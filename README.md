@@ -4,6 +4,12 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg) ![Node](https://img.shields.io/badge/Node-%3E%3D18-green.svg)
 
+## 演示
+
+![界面截图](docs/screenshot.png)
+
+![使用流程](docs/demo.gif)
+
 ## 特性
 
 - **本地处理**：文件默认不出本机，只在运行任务时把确认后的 Markdown 发给所选模型
