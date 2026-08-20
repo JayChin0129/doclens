@@ -1,0 +1,5 @@
+DocLens uses the following open-source project:
+
+- anydoc (https://github.com/firecrawl/anydoc) by Firecrawl, licensed under the MIT License.
+  Used via the npm package @firecrawl/anydoc for document-to-Markdown conversion.
+DocLens is an independent project and is not affiliated with, or endorsed by, Firecrawl.

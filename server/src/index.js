@@ -1,0 +1,115 @@
+import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import path from 'node:path';
+import fs from 'node:fs';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { convertBuffer } from './anydoc.js';
+import { streamTask, testConnection } from './ai.js';
+import { extractTablesAsText } from './tables.js';
+import { checkQuality } from './quality.js';
+import { TASKS } from './tasks.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const app = express();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
+
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+
+app.get('/api/health', (_req, res) => res.json({ ok: true }));
+app.get('/api/tasks', (_req, res) => res.json(Object.keys(TASKS).map((id) => ({ id, label: TASKS[id].label }))));
+
+app.post('/api/convert', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: '未收到文件' });
+    const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+    const start = performance.now();
+    const { markdown, format, fallback } = await convertBuffer(req.file.buffer, originalName);
+    const ms = Math.round((performance.now() - start) * 10) / 10;
+    res.json({ markdown, format, fallback, filename: originalName, ms, warnings: checkQuality(markdown) });
+  } catch (e) {
+    res.status(422).json({ error: e?.message || '转换失败', code: e?.code });
+  }
+});
+
+app.post('/api/tables', (req, res) => {
+  const { markdown } = req.body || {};
+  if (!markdown) return res.status(400).json({ error: '缺少文档内容' });
+  res.json({ result: extractTablesAsText(markdown) });
+});
+
+app.post('/api/test', async (req, res) => {
+  try {
+    const { baseURL, apiKey, model } = req.body || {};
+    const result = await testConnection({ baseURL, apiKey, model });
+    res.json(result);
+  } catch (e) {
+    res.json({ ok: false, message: e?.message || '测试失败' });
+  }
+});
+
+app.post('/api/run', async (req, res) => {
+  try {
+    const { markdown, documents, secondMarkdown, question, previousResult, customPrompt, task, baseURL, apiKey, model } = req.body || {};
+    if (!markdown) return res.status(400).json({ error: '缺少文档内容' });
+
+    const upstream = await streamTask({ markdown, documents, secondMarkdown, question, previousResult, customPrompt, task, baseURL, apiKey, model });
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const reader = upstream.body?.getReader();
+    if (!reader) {
+      res.status(502).json({ error: 'AI 未返回内容流' });
+      return;
+    }
+
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        const s = line.trim();
+        if (!s.startsWith('data:')) continue;
+        const payload = s.slice(5).trim();
+        if (payload === '[DONE]') {
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        try {
+          const j = JSON.parse(payload);
+          const d = j?.choices?.[0]?.delta || {};
+          const content = d.content;
+          const reasoning = d.reasoning_content || d.reasoning;
+          if (content) res.write(`data: ${JSON.stringify({ delta: content })}\n\n`);
+          else if (reasoning) res.write(`data: ${JSON.stringify({ reasoning })}\n\n`);
+        } catch {
+          /* skip */
+        }
+      }
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } catch (e) {
+    if (!res.headersSent) res.status(502).json({ error: e?.message || 'AI 调用失败' });
+    else res.end();
+  }
+});
+
+const dist = path.resolve(__dirname, '../../web/dist');
+if (fs.existsSync(dist)) {
+  app.use(express.static(dist));
+  app.get('*', (_req, res) => res.sendFile(path.join(dist, 'index.html')));
+}
+
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => console.log(`DocLens server on http://localhost:${PORT}`));
