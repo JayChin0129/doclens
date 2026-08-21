@@ -8,7 +8,6 @@
 
 ![界面截图](docs/screenshot.png)
 
-![使用流程](docs/demo.gif)
 
 ## 特性
 
