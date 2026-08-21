@@ -75,7 +75,7 @@ export async function testConnection({ baseURL, apiKey, model }) {
     resp = await fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ model: (model || '').trim() || 'gpt-4o-mini', max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] })
+      body: JSON.stringify({ model: (model || '').trim() || 'gpt-4o-mini', stream: true, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] })
     });
   } catch (e) {
     const msg = e?.message || String(e);

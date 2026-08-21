@@ -15,6 +15,38 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
+function contentToText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map((part) => contentToText(part)).join('');
+  if (value && typeof value === 'object') return contentToText(value.text ?? value.content ?? '');
+  return '';
+}
+
+function writeCompletionEvent(res, payload) {
+  if (payload === '[DONE]') {
+    res.write('data: [DONE]\n\n');
+    return true;
+  }
+
+  try {
+    const data = JSON.parse(payload);
+    if (data?.error) {
+      const message = typeof data.error === 'string' ? data.error : data.error.message;
+      if (message) res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
+      return false;
+    }
+    const choice = data?.choices?.[0] || {};
+    const delta = choice.delta || choice.message || {};
+    const content = contentToText(delta.content ?? choice.text ?? data.output_text);
+    const reasoning = contentToText(delta.reasoning_content ?? delta.reasoning ?? choice.reasoning_content);
+    if (content) res.write(`data: ${JSON.stringify({ delta: content })}\n\n`);
+    if (reasoning) res.write(`data: ${JSON.stringify({ reasoning })}\n\n`);
+  } catch {
+    // Ignore provider keep-alives and malformed SSE fragments.
+  }
+  return false;
+}
+
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
@@ -51,16 +83,37 @@ app.post('/api/test', async (req, res) => {
 });
 
 app.post('/api/run', async (req, res) => {
+  const requestAbort = new AbortController();
+  const abortWhenClientLeaves = () => {
+    if (!res.writableEnded) requestAbort.abort();
+  };
+  res.on('close', abortWhenClientLeaves);
+
   try {
     const { markdown, documents, secondMarkdown, question, previousResult, customPrompt, task, baseURL, apiKey, model } = req.body || {};
     if (!markdown) return res.status(400).json({ error: '缺少文档内容' });
 
-    const upstream = await streamTask({ markdown, documents, secondMarkdown, question, previousResult, customPrompt, task, baseURL, apiKey, model });
+    const upstream = await streamTask({ markdown, documents, secondMarkdown, question, previousResult, customPrompt, task, baseURL, apiKey, model }, requestAbort.signal);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+
+    const contentType = upstream.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('text/event-stream')) {
+      const payload = await upstream.text();
+      let data;
+      try {
+        data = JSON.parse(payload);
+      } catch {
+        throw new Error('AI 返回了无法识别的内容格式');
+      }
+      writeCompletionEvent(res, JSON.stringify(data));
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
 
     const reader = upstream.body?.getReader();
     if (!reader) {
@@ -80,28 +133,33 @@ app.post('/api/run', async (req, res) => {
         const s = line.trim();
         if (!s.startsWith('data:')) continue;
         const payload = s.slice(5).trim();
-        if (payload === '[DONE]') {
-          res.write('data: [DONE]\n\n');
+        if (writeCompletionEvent(res, payload)) {
           res.end();
           return;
         }
-        try {
-          const j = JSON.parse(payload);
-          const d = j?.choices?.[0]?.delta || {};
-          const content = d.content;
-          const reasoning = d.reasoning_content || d.reasoning;
-          if (content) res.write(`data: ${JSON.stringify({ delta: content })}\n\n`);
-          else if (reasoning) res.write(`data: ${JSON.stringify({ reasoning })}\n\n`);
-        } catch {
-          /* skip */
-        }
       }
+    }
+
+    const finalLine = buf.trim();
+    if (finalLine.startsWith('data:') && writeCompletionEvent(res, finalLine.slice(5).trim())) {
+      res.end();
+      return;
     }
     res.write('data: [DONE]\n\n');
     res.end();
   } catch (e) {
-    if (!res.headersSent) res.status(502).json({ error: e?.message || 'AI 调用失败' });
-    else res.end();
+    if (e?.name === 'AbortError' || requestAbort.signal.aborted) {
+      if (!res.writableEnded) res.end();
+    } else if (!res.headersSent) {
+      res.status(502).json({ error: e?.message || 'AI 调用失败' });
+    } else {
+      // Once SSE headers are sent, return a structured event instead of silently closing.
+      res.write(`data: ${JSON.stringify({ error: e?.message || 'AI 调用失败' })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  } finally {
+    res.off('close', abortWhenClientLeaves);
   }
 });
 

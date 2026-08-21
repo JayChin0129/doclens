@@ -8,6 +8,16 @@ type BatchItem = { name: string; markdown: string; ms?: number | null; error?: s
 type TestState = { status: 'idle' | 'testing' | 'ok' | 'error'; message: string };
 type ExtraDoc = { name: string; markdown: string };
 type CustomTask = { id: string; name: string; prompt: string };
+type ResultHistory = {
+  id: string;
+  task: string;
+  label: string;
+  fileName: string;
+  markdown: string;
+  extraDocs?: ExtraDoc[];
+  result: string;
+  createdAt: number;
+};
 
 const DEFAULT_CONFIG: AiConfig = {
   baseURL: 'https://api.deepseek.com',
@@ -61,6 +71,19 @@ function loadCustomTasks(): CustomTask[] {
   return [];
 }
 
+function loadHistory(): ResultHistory[] {
+  try {
+    const raw = localStorage.getItem('doclens:history');
+    if (raw) {
+      const items = JSON.parse(raw);
+      if (Array.isArray(items)) return items.map((item) => ({ ...item, markdown: item.markdown || '' }));
+    }
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
+
 export default function App() {
   const [markdown, setMarkdown] = useState('');
   const [fileName, setFileName] = useState('');
@@ -86,6 +109,8 @@ export default function App() {
   const [customName, setCustomName] = useState('');
   const [customPrompt, setCustomPrompt] = useState('');
   const [followUp, setFollowUp] = useState('');
+  const [history, setHistory] = useState<ResultHistory[]>(loadHistory);
+  const [copied, setCopied] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -95,6 +120,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('doclens:custom', JSON.stringify(customTasks));
   }, [customTasks]);
+
+  useEffect(() => {
+    localStorage.setItem('doclens:history', JSON.stringify(history.slice(0, 12)));
+  }, [history]);
 
   const applyProvider = useCallback((id: string) => {
     setProviderId(id);
@@ -160,11 +189,14 @@ export default function App() {
   }, []);
 
   const stop = useCallback(() => {
-    abortRef.current?.abort();
+    if (abortRef.current) {
+      abortRef.current.abort();
+      setError('已停止生成，当前已收到的内容仍可复制或导出');
+    }
   }, []);
 
   const runStream = useCallback(
-    async (task: string, bodyExtra: Record<string, unknown>) => {
+    async (task: string, bodyExtra: Record<string, unknown>, historyLabel?: string) => {
       setBusy('run');
       setError('');
       setResult('');
@@ -191,6 +223,7 @@ export default function App() {
         const decoder = new TextDecoder();
         let acc = '';
         let thinking = '';
+        let streamError = '';
         let buffer = '';
 
         while (true) {
@@ -208,6 +241,7 @@ export default function App() {
                 const j = JSON.parse(payload);
                 if (j.delta) acc += j.delta;
                 if (j.reasoning) thinking += j.reasoning;
+                if (j.error) streamError = j.error;
               } catch {
                 /* ignore */
               }
@@ -217,8 +251,23 @@ export default function App() {
           setReasoning(thinking);
         }
 
-        if (!acc) setError(thinking ? '模型只返回了思考过程，未给出最终答案' : 'AI 未返回内容');
-        else setResult(acc);
+        if (streamError) {
+          setError(streamError);
+        } else if (!acc) {
+          setError(thinking ? '模型只返回了思考过程，未给出最终答案' : 'AI 未返回内容');
+        } else {
+          setResult(acc);
+          setHistory((items) => [{
+            id: `${Date.now()}-${task}`,
+            task,
+            label: historyLabel || TASKS.find((item) => item.id === task)?.label || (task === 'ask' ? '追问' : 'AI 任务'),
+            fileName: fileName || '未命名文档',
+            markdown,
+            extraDocs,
+            result: acc,
+            createdAt: Date.now()
+          }, ...items].slice(0, 12));
+        }
       } catch (e) {
         if ((e as DOMException).name !== 'AbortError') {
           setError(e instanceof Error ? e.message : String(e));
@@ -228,7 +277,7 @@ export default function App() {
         abortRef.current = null;
       }
     },
-    [config]
+    [config, customTasks, extraDocs, fileName, markdown]
   );
 
   const runLocalTables = useCallback(async () => {
@@ -241,13 +290,17 @@ export default function App() {
       const res = await fetch('/api/tables', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ markdown }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '提取失败');
-      setResult(data.result || '');
+      const text = data.result || '';
+      setResult(text);
+      if (text) {
+        setHistory((items) => [{ id: `${Date.now()}-tables`, task: 'tables', label: '提取表格', fileName: fileName || '未命名文档', markdown, extraDocs, result: text, createdAt: Date.now() }, ...items].slice(0, 12));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
-  }, [markdown]);
+  }, [extraDocs, fileName, markdown]);
 
   const run = useCallback(
     (taskId: string) => {
@@ -276,7 +329,7 @@ export default function App() {
   const runCustom = useCallback(
     (ct: CustomTask) => {
       if (!markdown.trim()) { setError('请先拖入文档或粘贴 Markdown'); return; }
-      runStream('custom', { markdown, customPrompt: ct.prompt });
+      runStream('custom', { markdown, customPrompt: ct.prompt }, `自定义 · ${ct.name}`);
     },
     [markdown, runStream]
   );
@@ -312,7 +365,20 @@ export default function App() {
     if (fs.length) convertBatch(fs);
   }, [convertBatch]);
 
-  const copyText = (text: string) => { if (text) navigator.clipboard.writeText(text); };
+  const addExtraFiles = useCallback(async (files: File[]) => {
+    for (const file of files) await convertFile(file, 'extra');
+  }, [convertFile]);
+
+  const copyText = async (text: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied('已复制');
+      window.setTimeout(() => setCopied(''), 1600);
+    } catch {
+      setError('复制失败，请检查浏览器剪贴板权限');
+    }
+  };
 
   const downloadText = (name: string, text: string) => {
     const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
@@ -325,6 +391,24 @@ export default function App() {
 
   const downloadResult = () => { if (result) downloadText((fileName ? fileName.replace(/\.[^.]+$/, '') : 'result') + '.md', result); };
   const downloadCombined = () => { const md = batchItems.map((i) => `# ${i.name}\n\n${i.markdown}`).join('\n\n---\n\n'); downloadText('batch.md', md); };
+  const loadHistoryItem = (item: ResultHistory) => {
+    setResult(item.result);
+    setActiveTask(item.task);
+    setReasoning('');
+    setView('preview');
+    if (item.markdown) {
+      setMarkdown(item.markdown);
+      setFileName(item.fileName);
+      setFormat('history');
+      setMs(null);
+      setWarnings([]);
+      setExtraDocs(item.extraDocs || []);
+      setError('');
+    } else {
+      setError('这条旧历史只保存了分析结果，没有保存原文。重新转换文档后，新记录会支持完整恢复。');
+    }
+  };
+  const removeHistoryItem = (id: string) => setHistory((items) => items.filter((item) => item.id !== id));
 
   const placeholder = busy === 'convert' ? '转换中…' : '把 PDF / Word / PPT / Excel / RTF / EPUB / CSV 拖到这里，或点击选择文件';
 
@@ -391,7 +475,10 @@ export default function App() {
           <section className="panel">
             <div className="panel-head">
               <h2>1 · 文档 → Markdown</h2>
-              {fileName && <span className="badge">{fileName} · {format}{ms != null ? ` · ${ms}ms` : ''}</span>}
+              <div className="panel-head-actions">
+                {fileName && <span className="badge">{fileName} · {format}{ms != null ? ` · ${ms}ms` : ''}</span>}
+                {markdown && <button className="btn" onClick={() => { setMarkdown(''); setFileName(''); setFormat(''); setMs(null); setWarnings([]); setResult(''); setError(''); }}>清空</button>}
+              </div>
             </div>
             <div className={`drop${drag ? ' drag' : ''}`} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={onDrop} onClick={() => document.getElementById('file')?.click()}>
               <p>{placeholder}</p>
@@ -421,10 +508,10 @@ export default function App() {
           <section className="panel">
             <div className="panel-head"><h2>2 · 选任务，出结果</h2></div>
 
-            <div className="extra-docs">
-              <span className="hint">额外文档（用于对比 / 多文档）</span>
+            <div className="extra-docs" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); addExtraFiles(Array.from(e.dataTransfer.files || [])); }}>
+              <span className="hint">额外文档（可一次添加多份，用于对比 / 多文档）</span>
               <button className="btn" onClick={() => document.getElementById('extraFile')?.click()}>添加</button>
-              <input id="extraFile" type="file" hidden accept={ACCEPT} onChange={(e) => { const f = e.target.files?.[0]; if (f) convertFile(f, 'extra'); e.target.value = ''; }} />
+              <input id="extraFile" type="file" hidden multiple accept={ACCEPT} onChange={(e) => { const fs = Array.from(e.target.files || []); if (fs.length) addExtraFiles(fs); e.target.value = ''; }} />
               {extraDocs.map((d, i) => (
                 <span key={i} className="badge">{d.name}<button className="x" onClick={() => setExtraDocs((ds) => ds.filter((_, j) => j !== i))}>×</button></span>
               ))}
@@ -465,13 +552,35 @@ export default function App() {
             {result && (
               <div className="result">
                 <div className="toolbar">
-                  <button className="btn" onClick={() => copyText(result)}>复制</button>
+                  <button className="btn" onClick={() => copyText(result)}>复制{copied ? ` · ${copied}` : ''}</button>
                   <button className="btn" onClick={downloadResult}>导出 .md</button>
                 </div>
                 <div className="md-preview"><ReactMarkdown remarkPlugins={[remarkGfm]}>{addCitationLinks(result)}</ReactMarkdown></div>
                 <div className="followup">
                   <input placeholder="对结果继续追问…" value={followUp} onChange={(e) => setFollowUp(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') runAsk(); }} />
                   <button className="btn" onClick={runAsk}>追问</button>
+                </div>
+              </div>
+            )}
+            {history.length > 0 && (
+              <div className="history">
+                <div className="history-head">
+                  <div>
+                    <strong>最近结果</strong>
+                    <span className="hint">保存在当前浏览器，不会上传到服务器</span>
+                  </div>
+                  <button className="btn ghost" onClick={() => setHistory([])}>清空历史</button>
+                </div>
+                <div className="history-list">
+                  {history.map((item) => (
+                    <div className="history-item" key={item.id}>
+                      <button className="history-load" onClick={() => loadHistoryItem(item)}>
+                        <strong>{item.label}</strong>
+                        <span>{item.fileName} · {new Date(item.createdAt).toLocaleString()}{item.markdown ? '' : ' · 仅保存结果'}</span>
+                      </button>
+                      <button className="history-remove" title="删除这条记录" onClick={() => removeHistoryItem(item.id)}>×</button>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
