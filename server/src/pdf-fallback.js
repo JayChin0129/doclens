@@ -7,9 +7,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export function extractPdfMarkdown(buffer) {
   return new Promise((resolve, reject) => {
     const py = spawn('python', [path.join(__dirname, 'pdf_fallback.py')], {
+      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
       stdio: ['pipe', 'pipe', 'pipe']
     });
 
+    const timer = setTimeout(() => {
+      py.kill();
+      reject(new Error('PDF 备用解析超过 90 秒，请拆分文档后重试'));
+    }, 90_000);
+    // The interpreter can exit before reading stdin (e.g. missing pdfplumber).
+    py.stdin.on('error', (error) => {
+      if (error.code !== 'EPIPE') reject(error);
+    });
     const chunks = [];
     let err = '';
 
@@ -21,6 +30,7 @@ export function extractPdfMarkdown(buffer) {
     });
 
     py.on('close', (code) => {
+      clearTimeout(timer);
       if (code !== 0) {
         const msg = err.trim() || ('PDF 解析失败 (python exit ' + code + ')');
         if (msg.includes('ModuleNotFoundError') || msg.includes('No module named')) {

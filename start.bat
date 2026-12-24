@@ -19,6 +19,9 @@ if not exist "node_modules" (
   )
 )
 
+python -c "import pdfplumber" >nul 2>nul
+if errorlevel 1 echo [INFO] Optional PDF fallback unavailable. Install Python and run python -m pip install pdfplumber
+
 echo Starting DocLens... The browser will open automatically.
 call npm run dev
 

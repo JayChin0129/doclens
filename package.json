@@ -1,9 +1,10 @@
 {
   "name": "doclens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "workspaces": ["server", "web"],
   "scripts": {
+    "test": "node --test server/src/conversion.test.js",
     "dev": "concurrently -n server,web -c blue,green \"npm:dev:server\" \"npm:dev:web\"",
     "dev:server": "npm --workspace server run dev",
     "dev:web": "npm --workspace web run dev",

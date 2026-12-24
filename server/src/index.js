@@ -1,5 +1,4 @@
 import express from 'express';
-import cors from 'cors';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -8,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { convertBuffer } from './anydoc.js';
 import { streamTask, testConnection } from './ai.js';
 import { extractTablesAsText } from './tables.js';
-import { checkQuality } from './quality.js';
 import { TASKS } from './tasks.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,7 +45,13 @@ function writeCompletionEvent(res, payload) {
   return false;
 }
 
-app.use(cors());
+app.use('/api', (req, res, next) => {
+  const origin = req.get('origin');
+  if (origin && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    return res.status(403).json({ error: '仅允许本地页面访问' });
+  }
+  next();
+});
 app.use(express.json({ limit: '10mb' }));
 
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
@@ -58,9 +62,9 @@ app.post('/api/convert', upload.single('file'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: '未收到文件' });
     const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
     const start = performance.now();
-    const { markdown, format, fallback } = await convertBuffer(req.file.buffer, originalName);
+    const { markdown, format, fallback, score, warnings } = await convertBuffer(req.file.buffer, originalName);
     const ms = Math.round((performance.now() - start) * 10) / 10;
-    res.json({ markdown, format, fallback, filename: originalName, ms, warnings: checkQuality(markdown) });
+    res.json({ markdown, format, fallback, filename: originalName, ms, score, warnings });
   } catch (e) {
     res.status(422).json({ error: e?.message || '转换失败', code: e?.code });
   }
@@ -163,6 +167,12 @@ app.post('/api/run', async (req, res) => {
   }
 });
 
+app.use((err, _req, res, next) => {
+  if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: '文件超过 50 MB，请拆分后重试' });
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: '请求超过 10 MB，请缩短文档' });
+  next(err);
+});
+
 const dist = path.resolve(__dirname, '../../web/dist');
 if (fs.existsSync(dist)) {
   app.use(express.static(dist));
@@ -170,4 +180,4 @@ if (fs.existsSync(dist)) {
 }
 
 const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => console.log(`DocLens server on http://localhost:${PORT}`));
+app.listen(PORT, '127.0.0.1', () => console.log(`DocLens server on http://localhost:${PORT}`));
