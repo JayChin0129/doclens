@@ -3,6 +3,8 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { chunkMarkdown, addCitationLinks } from './lib';
 
+import { readHistory, saveHistory } from './history';
+
 type AiConfig = { baseURL: string; apiKey: string; model: string };
 type BatchItem = { name: string; markdown: string; ms?: number | null; error?: string };
 type TestState = { status: 'idle' | 'testing' | 'ok' | 'error'; message: string };
@@ -54,7 +56,7 @@ const CITATION_TASKS = ['summarize', 'keypoints', 'analyze'];
 function loadConfig(): AiConfig {
   try {
     const raw = localStorage.getItem('doclens:config');
-    if (raw) return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
+    if (raw) return { ...DEFAULT_CONFIG, ...JSON.parse(raw), apiKey: '' };
   } catch {
     /* ignore */
   }
@@ -89,6 +91,7 @@ export default function App() {
   const [fileName, setFileName] = useState('');
   const [format, setFormat] = useState('');
   const [ms, setMs] = useState<number | null>(null);
+  const [report, setReport] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
   const [extraDocs, setExtraDocs] = useState<ExtraDoc[]>([]);
   const [busy, setBusy] = useState<'convert' | 'run' | null>(null);
@@ -109,26 +112,47 @@ export default function App() {
   const [customName, setCustomName] = useState('');
   const [customPrompt, setCustomPrompt] = useState('');
   const [followUp, setFollowUp] = useState('');
-  const [history, setHistory] = useState<ResultHistory[]>(loadHistory);
+  const [history, setHistory] = useState<ResultHistory[]>([]);
+  const [historyReady, setHistoryReady] = useState(false);
   const [copied, setCopied] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    localStorage.setItem('doclens:config', JSON.stringify(config));
+    try {
+      const { baseURL, model } = config;
+      localStorage.setItem('doclens:config', JSON.stringify({ baseURL, model }));
+    } catch { setError('无法保存模型配置，请检查浏览器存储权限'); }
   }, [config]);
 
   useEffect(() => {
-    localStorage.setItem('doclens:custom', JSON.stringify(customTasks));
+    try { localStorage.setItem('doclens:custom', JSON.stringify(customTasks)); }
+    catch { setError('无法保存自定义任务，请检查浏览器存储空间'); }
   }, [customTasks]);
 
   useEffect(() => {
-    localStorage.setItem('doclens:history', JSON.stringify(history.slice(0, 12)));
-  }, [history]);
+    let active = true;
+    readHistory<ResultHistory>().then((saved) => {
+      if (!active) return;
+      const previous = saved ?? loadHistory();
+      setHistory((current) => [...current, ...previous].slice(0, 12));
+      setHistoryReady(true);
+    }).catch(() => {
+      if (active) setError('历史记录无法读取，新记录仅在本页保留');
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!historyReady) return;
+    saveHistory(history)
+      .then(() => localStorage.removeItem('doclens:history'))
+      .catch(() => setError('历史记录未能保存，请检查浏览器存储空间'));
+  }, [history, historyReady]);
 
   const applyProvider = useCallback((id: string) => {
     setProviderId(id);
     const p = PROVIDERS.find((x) => x.id === id);
-    if (p) setConfig((c) => ({ ...c, baseURL: p.baseURL, model: p.model }));
+    if (p) setConfig((c) => ({ ...c, apiKey: '', baseURL: p.baseURL, model: p.model }));
   }, []);
 
   const testConnection = useCallback(async () => {
@@ -157,6 +181,7 @@ export default function App() {
         setFileName(data.filename || file.name);
         setFormat(data.format || '');
         setMs(typeof data.ms === 'number' ? data.ms : null);
+        setReport((data.fallback || 'anydoc') + ' · 初始质量 ' + data.score + '/100 · ' + data.markdown.length.toLocaleString() + ' 字符');
         setWarnings(data.warnings || []);
       } else {
         setExtraDocs((ds) => [...ds, { name: data.filename || file.name, markdown: data.markdown || '' }]);
@@ -401,7 +426,7 @@ export default function App() {
       setFileName(item.fileName);
       setFormat('history');
       setMs(null);
-      setWarnings([]);
+      setReport(''); setWarnings([]);
       setExtraDocs(item.extraDocs || []);
       setError('');
     } else {
@@ -417,7 +442,7 @@ export default function App() {
       <header className="header">
         <div>
           <h1>DocLens</h1>
-          <p>本地 · 透明 · 毫秒级转换，先看 AI 读到了什么，再让它干活</p>
+          <p>本地转换 · 检查解析质量，再选择要交给 AI 的内容</p>
         </div>
         <div className="mode-tabs">
           <button className={`btn${mode === 'single' ? ' active' : ''}`} onClick={() => setMode('single')}>单文档</button>
@@ -441,8 +466,8 @@ export default function App() {
             </button>
             {testState.message && (<span className={testState.status === 'ok' ? 'test-ok' : 'test-err'}>{testState.message}</span>)}
           </div>
-          <label>Base URL（OpenAI 兼容）<input value={config.baseURL} onChange={(e) => setConfig({ ...config, baseURL: e.target.value })} placeholder="https://api.deepseek.com" /></label>
-          <label>API Key（本地模型可留空）<input type="password" value={config.apiKey} onChange={(e) => setConfig({ ...config, apiKey: e.target.value })} placeholder="sk-..." /></label>
+          <label>Base URL（OpenAI 兼容）<input value={config.baseURL} onChange={(e) => setConfig({ ...config, apiKey: '', baseURL: e.target.value })} placeholder="https://api.deepseek.com" /></label>
+          <label>API Key（仅本页有效，刷新后清除）<input type="password" value={config.apiKey} onChange={(e) => setConfig({ ...config, apiKey: e.target.value })} placeholder="sk-..." /></label>
           <label>模型<input value={config.model} onChange={(e) => setConfig({ ...config, model: e.target.value })} placeholder="deepseek-v4-pro / qwen-plus / ..." /></label>
           <p className="hint">支持 OpenAI / DeepSeek / Ollama / Moonshot / 通义千问 / 智谱 / SiliconFlow 等 OpenAI 兼容接口。</p>
         </div>
@@ -477,13 +502,14 @@ export default function App() {
               <h2>1 · 文档 → Markdown</h2>
               <div className="panel-head-actions">
                 {fileName && <span className="badge">{fileName} · {format}{ms != null ? ` · ${ms}ms` : ''}</span>}
-                {markdown && <button className="btn" onClick={() => { setMarkdown(''); setFileName(''); setFormat(''); setMs(null); setWarnings([]); setResult(''); setError(''); }}>清空</button>}
+                {markdown && <button className="btn" onClick={() => { setMarkdown(''); setFileName(''); setFormat(''); setMs(null); setReport(''); setWarnings([]); setResult(''); setError(''); }}>清空</button>}
               </div>
             </div>
             <div className={`drop${drag ? ' drag' : ''}`} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={onDrop} onClick={() => document.getElementById('file')?.click()}>
               <p>{placeholder}</p>
               <input id="file" type="file" hidden accept={ACCEPT} onChange={(e) => { const f = e.target.files?.[0]; if (f) convertFile(f, 'a'); e.target.value = ''; }} />
             </div>
+            {report && <div className="hint" role="status">{report}（按乱码和排版特征估算）</div>}
             {warnings.length > 0 && (<div className="warnings">{warnings.map((w, i) => <p key={i}>⚠ {w}</p>)}</div>)}
             {markdown && (
               <div className="markdown-box">
